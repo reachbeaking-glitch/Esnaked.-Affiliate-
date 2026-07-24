@@ -1,0 +1,308 @@
+// esnaked.com — affiliate portal data model
+//
+// Money is stored in integer cents everywhere. Never floats.
+// Rates are stored in basis points (bps): 10000 bps = 100%.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Affiliate account
+// ---------------------------------------------------------------------------
+
+enum AffiliateStatus {
+  PENDING // signed up, awaiting approval
+  ACTIVE // approved, earning
+  SUSPENDED // manually frozen; links stop converting
+  REJECTED
+}
+
+enum Role {
+  AFFILIATE
+  ADMIN
+}
+
+model Affiliate {
+  id           String          @id @default(cuid())
+  email        String          @unique
+  passwordHash String
+  name         String
+  // The affiliate's public tracking code, e.g. "VIPER7K". Appears in every link.
+  code         String          @unique
+  role         Role            @default(AFFILIATE)
+  status       AffiliateStatus @default(PENDING)
+
+  // Affiliate's share OF THE PLATFORM FEE, in bps. Overridable per-affiliate
+  // so you can hand a star promoter 30% without touching anyone else.
+  commissionBps Int @default(2000)
+
+  // Profile / application answers
+  country         String?
+  promotionMethod String? // "YouTube", "Discord community", ...
+  audienceSize    String?
+  website         String?
+  notes           String? // internal admin notes
+
+  // Payout details
+  payoutMethod  PayoutMethod?
+  payoutAddress String? // bank ref / crypto address / email, depending on method
+  payoutCurrency String       @default("USD")
+
+  emailVerified Boolean   @default(false)
+  lastLoginAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  links       ReferralLink[]
+  clicks      Click[]
+  players     ReferredPlayer[]
+  commissions Commission[]
+  payouts     Payout[]
+  events      ActivityEvent[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Links & campaigns
+// ---------------------------------------------------------------------------
+
+// An affiliate can spin up as many named links as they like, each with its own
+// sub-id, so they can tell TikTok traffic from Discord traffic.
+model ReferralLink {
+  id          String  @id @default(cuid())
+  affiliateId String
+  label       String // "TikTok bio", "Discord pinned", ...
+  subId       String // short slug appended as ?sid=
+  // Where on the platform the click should land (deep links to a duel lobby etc.)
+  destination String  @default("/")
+  archived    Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  affiliate Affiliate @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  clicks    Click[]
+
+  @@unique([affiliateId, subId])
+  @@index([affiliateId])
+}
+
+// ---------------------------------------------------------------------------
+// Tracking
+// ---------------------------------------------------------------------------
+
+model Click {
+  id          String  @id @default(cuid())
+  affiliateId String
+  linkId      String?
+
+  // Anonymous visitor id we drop in a cookie; ties a later signup back here.
+  visitorId String
+
+  ipHash    String? // sha256(ip + secret) — never store raw IPs
+  userAgent String?
+  referer   String?
+  country   String?
+  device    String? // mobile | desktop | tablet
+
+  // Set once this click is credited with a player registration.
+  converted Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  affiliate Affiliate     @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  link      ReferralLink? @relation(fields: [linkId], references: [id], onDelete: SetNull)
+
+  @@index([affiliateId, createdAt])
+  @@index([visitorId])
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Referred players (mirrors of accounts living on the game platform)
+// ---------------------------------------------------------------------------
+
+enum PlayerStatus {
+  REGISTERED // made an account
+  ACTIVE // has played at least one duel
+  DORMANT // no duel in 30d
+  BANNED // cheating / fraud — commissions frozen
+}
+
+model ReferredPlayer {
+  id          String @id @default(cuid())
+  affiliateId String
+
+  // The player's id on esnaked.com. Source of truth lives over there.
+  platformUserId String       @unique
+  username       String?
+  country        String?
+  status         PlayerStatus @default(REGISTERED)
+
+  // Denormalised rollups, kept in sync as duels settle. Cheap dashboards.
+  duelsPlayed      Int @default(0)
+  wageredCents     BigInt @default(0) // this player's share of pots
+  rakeCents        BigInt @default(0) // platform fee attributable to them
+  commissionCents  BigInt @default(0) // what the affiliate earned off them
+
+  subId String? // which campaign brought them in
+
+  registeredAt DateTime  @default(now())
+  lastDuelAt   DateTime?
+
+  affiliate   Affiliate    @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  duels       DuelRecord[]
+  commissions Commission[]
+
+  @@index([affiliateId, registeredAt])
+  @@index([status])
+}
+
+// A settled duel, as reported by the platform. One row per referred player per
+// duel — if both players in a duel were referred, the platform fires two
+// postbacks and we write two rows.
+model DuelRecord {
+  id       String @id @default(cuid())
+  playerId String
+
+  // Platform's duel id. Unique per player so a retried postback can't double-pay.
+  platformDuelId String
+
+  potCents        Int // total pot for the duel
+  playerStakeCents Int // what THIS player put in
+  // Platform fee attributable to this player = fee% * their stake.
+  rakeCents       Int
+  commissionCents Int // affiliate's cut of that rake
+  won             Boolean @default(false)
+
+  settledAt DateTime @default(now())
+
+  player     ReferredPlayer @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  commission Commission?
+
+  @@unique([playerId, platformDuelId])
+  @@index([settledAt])
+}
+
+// ---------------------------------------------------------------------------
+// Commission ledger — append-only, one row per earning event
+// ---------------------------------------------------------------------------
+
+enum CommissionStatus {
+  PENDING // duel settled, inside the reversal window
+  APPROVED // cleared, counts toward withdrawable balance
+  PAID // included in a completed payout
+  REVERSED // chargeback / fraud / player banned
+}
+
+model Commission {
+  id          String @id @default(cuid())
+  affiliateId String
+  playerId    String?
+  duelId      String? @unique
+
+  amountCents Int
+  // Snapshot of the rate at the time of earning, so historical rows stay
+  // truthful if the affiliate's rate changes later.
+  rateBps     Int
+  rakeCents   Int
+
+  status CommissionStatus @default(PENDING)
+
+  payoutId String?
+  note     String?
+
+  createdAt  DateTime  @default(now())
+  approvedAt DateTime?
+
+  affiliate Affiliate       @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  player    ReferredPlayer? @relation(fields: [playerId], references: [id], onDelete: SetNull)
+  duel      DuelRecord?     @relation(fields: [duelId], references: [id], onDelete: SetNull)
+  payout    Payout?         @relation(fields: [payoutId], references: [id], onDelete: SetNull)
+
+  @@index([affiliateId, createdAt])
+  @@index([affiliateId, status])
+  @@index([payoutId])
+}
+
+// ---------------------------------------------------------------------------
+// Payouts
+// ---------------------------------------------------------------------------
+
+enum PayoutMethod {
+  BANK_TRANSFER
+  PAYPAL
+  CRYPTO_USDT
+  MOBILE_MONEY
+}
+
+enum PayoutStatus {
+  REQUESTED
+  APPROVED
+  PROCESSING
+  COMPLETED
+  REJECTED
+}
+
+model Payout {
+  id          String @id @default(cuid())
+  affiliateId String
+
+  amountCents Int
+  method      PayoutMethod
+  address     String // snapshot of destination at request time
+  currency    String       @default("USD")
+  status      PayoutStatus @default(REQUESTED)
+
+  reference   String? // bank/crypto tx reference once sent
+  adminNote   String?
+
+  requestedAt DateTime  @default(now())
+  processedAt DateTime?
+
+  affiliate   Affiliate    @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  commissions Commission[]
+
+  @@index([affiliateId, requestedAt])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Activity feed / audit trail
+// ---------------------------------------------------------------------------
+
+model ActivityEvent {
+  id          String  @id @default(cuid())
+  affiliateId String?
+
+  type    String // "signup", "player.registered", "commission.earned", "payout.requested", ...
+  message String
+  meta    Json?
+
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  affiliate Affiliate? @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+
+  @@index([affiliateId, createdAt])
+}
+
+// Idempotency guard for postbacks: the platform can safely retry.
+model PostbackLog {
+  id          String   @id @default(cuid())
+  idempotencyKey String @unique
+  endpoint    String
+  payload     Json
+  status      String // "ok" | "duplicate" | "error"
+  error       String?
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+}
